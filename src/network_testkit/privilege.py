@@ -18,8 +18,18 @@ class PrivilegeError(RuntimeError):
     """Capture would need a broader grant than a per-run dumpcap group."""
 
 
+def _getcap() -> str:
+    found = shutil.which("getcap")
+    if found:
+        return found
+    for candidate in ("/usr/sbin/getcap", "/sbin/getcap"):
+        if os.access(candidate, os.X_OK):
+            return candidate
+    return ""
+
+
 def _caps(path: Path) -> str:
-    getcap = shutil.which("getcap")
+    getcap = _getcap()
     if not getcap:
         return ""
     result = subprocess.run([getcap, str(path)], check=False, capture_output=True, text=True)
