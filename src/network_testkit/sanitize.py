@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-from network_testkit.av_xml import allowlisted, fault_code
+from network_testkit.av_xml import allowlisted, fault_code, rel_position
 
 MAX_SEGMENT = 16 * 1024
 MAX_FLOW = 64 * 1024
@@ -20,7 +20,13 @@ _HEX = re.compile(r"[0-9a-fA-F]+")
 
 REQUEST_KEYS = ("ts", "elapsed_ms", "stream", "direction", "action")
 RESPONSE_KEYS = REQUEST_KEYS + ("http_status", "fault_code", "rtt_ms")
-OPTIONAL_KEYS = ("transport_state", "current_speed", "requested_speed", "current_actions")
+OPTIONAL_KEYS = (
+    "transport_state",
+    "current_speed",
+    "requested_speed",
+    "current_actions",
+    "position_s",
+)
 
 
 def _pair(request: dict[str, object], response: dict[str, object]) -> dict[str, object]:
@@ -34,7 +40,7 @@ def _pair(request: dict[str, object], response: dict[str, object]) -> dict[str, 
     }
     if "requested_speed" in request:
         pair["requested_speed"] = request["requested_speed"]
-    for key in ("transport_state", "current_speed", "current_actions"):
+    for key in ("transport_state", "current_speed", "current_actions", "position_s"):
         if key in response:
             pair[key] = response[key]
     return pair
@@ -173,6 +179,7 @@ class _Observed:
     status: int | None
     fault: int | None
     fields: dict[str, object] = field(default_factory=dict)
+    position_s: int | float | None = None
 
 
 def _messages(
@@ -204,7 +211,14 @@ def _messages(
         if start.startswith(b"HTTP/"):
             parts = start.split()
             status = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
-            item = _Observed(_stamp_at(cover, body_end - 1), None, status, fault_code(body), fields)
+            item = _Observed(
+                _stamp_at(cover, body_end - 1),
+                None,
+                status,
+                fault_code(body),
+                fields,
+                rel_position(body),
+            )
         elif start.startswith((b"POST ", b"GET ", b"HEAD ", b"M-POST ")):
             item = _Observed(
                 _stamp_at(cover, max(cursor, body_end - 1)),
@@ -283,19 +297,20 @@ def evidence(
                 **request.fields,
             }
         )
-        rows.append(
-            {
-                "ts": item.ts,
-                "elapsed_ms": elapsed(item.ts),
-                "stream": stream,
-                "direction": "response",
-                "action": request.action,
-                "http_status": item.status,
-                "fault_code": item.fault,
-                "rtt_ms": rtt,
-                **item.fields,
-            }
-        )
+        response_row: dict[str, object] = {
+            "ts": item.ts,
+            "elapsed_ms": elapsed(item.ts),
+            "stream": stream,
+            "direction": "response",
+            "action": request.action,
+            "http_status": item.status,
+            "fault_code": item.fault,
+            "rtt_ms": rtt,
+            **item.fields,
+        }
+        if request.action == "GetPositionInfo" and item.position_s is not None:
+            response_row["position_s"] = item.position_s
+        rows.append(response_row)
     for queue in pending.values():
         for item in queue:
             if item.action:

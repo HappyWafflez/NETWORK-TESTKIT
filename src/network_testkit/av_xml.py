@@ -42,6 +42,7 @@ ACTION_NAMES = frozenset(
     }
 )
 _SPEED = re.compile(r"-?\d+")
+_CLOCK = re.compile(r"(\d{1,2}):([0-5]\d):([0-5]\d)(?:\.(\d{1,3}))?")
 _VALUE_ATTR = frozenset({"val", "value"})
 
 
@@ -75,6 +76,39 @@ def _root(body: bytes) -> ET.Element | None:
         return ET.fromstring(body)
     except ET.ParseError:
         return None
+
+
+def _clock(text: str) -> int | float | None:
+    match = _CLOCK.fullmatch(text)
+    if not match:
+        return None
+    hours = int(match.group(1))
+    if hours > 23:
+        return None
+    minutes = int(match.group(2))
+    seconds = int(match.group(3))
+    frac = match.group(4)
+    millis = int(frac.ljust(3, "0")) if frac else 0
+    total = ((hours * 60 + minutes) * 60 + seconds) * 1000 + millis
+    if millis == 0:
+        return total // 1000
+    return total / 1000
+
+
+def rel_position(body: bytes) -> int | float | None:
+    """Seconds from the first RelTime element, or None when it is not a clock."""
+    root = _root(body)
+    if root is None:
+        return None
+    for element in root.iter():
+        if _local(element.tag) != "RelTime":
+            continue
+        for text in _texts(element):
+            position = _clock(text)
+            if position is not None:
+                return position
+        return None
+    return None
 
 
 def fault_code(body: bytes) -> int | None:

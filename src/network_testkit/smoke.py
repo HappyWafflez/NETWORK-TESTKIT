@@ -69,6 +69,20 @@ class _Handler(BaseHTTPRequestHandler):
             )
             self.connection.sendall(_http(200, "OK", body))
             return
+        if name == "GetPositionInfo":
+            body = _soap(
+                f'<u:GetPositionInfoResponse xmlns:u="{AV}">'
+                '<RelTime u:val="0:00:12"/>'
+                "<TrackURI>http://192.0.2.10/example-clip.mp4</TrackURI>"
+                "</u:GetPositionInfoResponse>"
+            )
+            raw = _http(200, "OK", body)
+            cut = raw.find(b"0:00:12") + 4
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.connection.sendall(raw[:cut])
+            time.sleep(0.05)
+            self.connection.sendall(raw[cut:])
+            return
         if name == "Play":
             self.connection.sendall(_http(200, "OK", _soap("")))
             return
@@ -169,6 +183,10 @@ def run_smoke(out_dir: Path) -> int:
         if play.get("requested_speed") != 2 or "424242" in blob:
             print("requested speed missing or an id was retained", file=sys.stderr)
             return 4
+        position = by_action.get("GetPositionInfo") or {}
+        if position.get("position_s") != 12 or "0:00:12" in blob:
+            print("numeric position missing or the clock text was retained", file=sys.stderr)
+            return 4
         if summary.get("stopped") != "stop-file" or summary.get("duration_s") != 150:
             print("early stop under the 150s cap was not recorded", file=sys.stderr)
             return 4
@@ -209,6 +227,7 @@ def _exchange(port: int) -> None:
         bodies = {
             "GetTransportInfo": "<InstanceID>0</InstanceID>",
             "GetCurrentTransportActions": "<InstanceID>0</InstanceID>",
+            "GetPositionInfo": "<InstanceID>0</InstanceID>",
             "Play": "<InstanceID>424242</InstanceID><Speed>2</Speed>",
             "StatusProbe": "<InstanceID>0</InstanceID>",
         }

@@ -73,13 +73,14 @@ PYTHONPATH=src python3 -m network_testkit invocation \
 
 ## Sample output
 
-Times below are illustrative. A row always has the action, direction, stream, and time. A response also has the HTTP status, UPnP error code, and round-trip time. Transport state, integer speed, and known action names are added only when the XML contains them.
+Times below are illustrative. A row always has the action, direction, stream, and time. A response also has the HTTP status, UPnP error code, and round-trip time. Transport state, integer speed, and known action names are added only when the XML contains them. A `GetPositionInfo` response may add `position_s`.
 
 ```json
 {"action":"GetTransportInfo","direction":"request","elapsed_ms":0,"stream":0,"ts":"2026-01-01T00:00:00.000+00:00"}
 {"action":"GetTransportInfo","current_speed":1,"direction":"response","elapsed_ms":12,"fault_code":null,"http_status":200,"rtt_ms":12,"stream":0,"transport_state":"STOPPED","ts":"2026-01-01T00:00:00.012+00:00"}
 {"action":"StatusProbe","direction":"request","elapsed_ms":20,"stream":0,"ts":"2026-01-01T00:00:00.020+00:00"}
 {"action":"StatusProbe","direction":"response","elapsed_ms":28,"fault_code":401,"http_status":500,"rtt_ms":8,"stream":0,"ts":"2026-01-01T00:00:00.028+00:00"}
+{"action":"GetPositionInfo","direction":"response","elapsed_ms":40,"fault_code":null,"http_status":200,"position_s":90,"rtt_ms":4,"stream":0,"ts":"2026-01-01T00:00:00.040+00:00"}
 ```
 
 The summary pairs each request with the response on the same TCP stream and repeats the action, HTTP status, error code, and round-trip time. It also records the capture window, the single endpoint, and whether the interface stayed out of promiscuous mode.
@@ -93,6 +94,7 @@ The summary pairs each request with the response on the same TCP stream and repe
 - No packet-capture file is written. TCP payloads are reassembled in memory, reduced to the fields above, and discarded.
 - Bodies, headers other than the AVTransport action name and status line, URIs, credentials, and identifiers are not recorded.
 - Optional fields are an allowlisted transport state (`STOPPED`, `PLAYING`, `TRANSITIONING`, `PAUSED_PLAYBACK`, `PAUSED_RECORDING`, `RECORDING`, `NO_MEDIA_PRESENT`), an integer speed from -8 to 8 (`current_speed` or `requested_speed`), and known AVTransport action names in `current_actions`. Prefixes and `val` or `value` attributes are read. The XML is discarded.
+- `position_s` is added only to a `GetPositionInfo` response. It is seconds from `RelTime`: a whole number, or a fraction to milliseconds, from 0 through 24 hours. The clock text is not kept.
 - A response that is split across TCP segments is joined before it is parsed. Actions on one kept-alive connection stay in order. Malformed XML keeps the HTTP status and drops the extra fields.
 - Traffic for any service other than AVTransport is counted as dropped and is not named in the output.
 

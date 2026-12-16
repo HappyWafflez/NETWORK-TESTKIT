@@ -6,7 +6,9 @@ import json
 import unittest
 from pathlib import Path
 
+from network_testkit.av_xml import rel_position
 from network_testkit.sanitize import Segment, evidence, parse_tshark_line
+from support import envelope
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
@@ -83,6 +85,47 @@ class EvidenceTests(unittest.TestCase):
             self.assertEqual(pair[key], value)
         for extra in ("transport_state", "current_speed", "requested_speed", "current_actions"):
             self.assertNotIn(extra, pair)
+
+    def test_rel_position_validation(self) -> None:
+        prefixed = (
+            '<u:RelTime xmlns:u="urn:schemas-upnp-org:service:AVTransport:1" '
+            'u:val="0:00:01.5"/>'
+        )
+        self.assertEqual(rel_position(envelope("<RelTime>0:00:00</RelTime>")), 0)
+        self.assertEqual(rel_position(envelope("<RelTime>0:01:30</RelTime>")), 90)
+        self.assertEqual(rel_position(envelope("<RelTime>0:00:01.25</RelTime>")), 1.25)
+        self.assertEqual(rel_position(envelope(prefixed)), 1.5)
+        self.assertIsNone(rel_position(envelope("<RelTime>NOT_IMPLEMENTED</RelTime>")))
+        self.assertIsNone(rel_position(envelope('<RelTime u:val="99:99:99">NOT_IMPLEMENTED</RelTime>')))
+        self.assertIsNone(rel_position(envelope("<RelTime>0:00:01.1234</RelTime>")))
+        self.assertIsNone(rel_position(envelope("<RelTime>0:60:00</RelTime>")))
+        self.assertIsNone(rel_position(envelope("<RelTime>24:00:00</RelTime>")))
+        self.assertIsNone(rel_position(envelope("<Track>3</Track>")))
+        self.assertIsNone(rel_position(b"<RelTime>0:00:01"))
+
+    def test_position_on_getpositioninfo_replies_only(self) -> None:
+        doc = load("position-reltime.json")
+        rows, summary = evidence(
+            segments_of(doc),
+            local=doc["local"],
+            renderer=doc["renderer"],
+            port=doc["port"],
+        )
+        rendered = json.dumps({"rows": rows, "summary": summary})
+        for secret in doc["expect"]["absent"]:
+            self.assertNotIn(secret, rendered)
+        pairs = summary["pairs"]
+        self.assertEqual([pair["action"] for pair in pairs], doc["expect"]["actions"])
+        self.assertEqual([pair["rtt_ms"] for pair in pairs], doc["expect"]["rtts"])
+        for pair, position in zip(pairs, doc["expect"]["positions"]):
+            if position is None:
+                self.assertNotIn("position_s", pair)
+            else:
+                self.assertEqual(pair["position_s"], position)
+        self.assertEqual(pairs[-1]["transport_state"], "PLAYING")
+        for row in rows:
+            if row["direction"] == "request":
+                self.assertNotIn("position_s", row)
 
     def test_other_service_is_counted_not_named(self) -> None:
         doc = load("other-service.json")

@@ -206,6 +206,81 @@ def malformed_fixture() -> dict[str, object]:
     }
 
 
+def position_fixture() -> dict[str, object]:
+    """GetPositionInfo RelTime values, including a split fractional clock."""
+    bodies = [
+        envelope(
+            "<InstanceID>424242</InstanceID>"
+            f"<TrackURI>{URI}</TrackURI>"
+            "<TrackMetaData>clip-title</TrackMetaData>"
+            "<AbsTime>0:10:00</AbsTime>"
+            "<RelTime>0:00:00</RelTime>"
+        ),
+        envelope('<u:RelTime xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">0:01:30</u:RelTime>'),
+        envelope(
+            '<u:GetPositionInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">'
+            "<TrackDuration>1:00:00</TrackDuration>"
+            '<RelTime u:val="0:00:01.5"/>'
+            "</u:GetPositionInfoResponse>"
+        ),
+        envelope('<RelTime u:val="99:99:99">NOT_IMPLEMENTED</RelTime>'),
+        envelope("<Track>3</Track><TrackDuration>1:11:11</TrackDuration>"),
+        envelope(
+            "<CurrentTransportState>PLAYING</CurrentTransportState><RelTime>0:00:09</RelTime>"
+        ),
+    ]
+    actions = ["GetPositionInfo"] * 5 + ["GetTransportInfo"]
+    segments: list[dict[str, object]] = []
+    client = 1000
+    server = 8000
+    clock = 20.0
+    rtts: list[int] = []
+    for index, (action, body) in enumerate(zip(actions, bodies)):
+        req = request(AV, action, envelope("<InstanceID>0</InstanceID>"))
+        segments.append(segment(clock, client, LOCAL, RENDERER, 40010, PORT, req))
+        client += len(req)
+        resp = response(200, "OK", body)
+        marker = b"0:00:01.5"
+        if index == 2 and marker in resp:
+            cut = resp.find(marker) + 4
+            segments.append(segment(clock + 0.02, server, RENDERER, LOCAL, PORT, 40010, resp[:cut]))
+            segments.append(segment(clock + 0.05, server + cut, RENDERER, LOCAL, PORT, 40010, resp[cut:]))
+            rtts.append(50)
+        else:
+            segments.append(segment(clock + 0.02, server, RENDERER, LOCAL, PORT, 40010, resp))
+            rtts.append(20)
+        server += len(resp)
+        clock += 0.1
+    return {
+        "local": LOCAL,
+        "renderer": RENDERER,
+        "port": PORT,
+        "segments": segments,
+        "expect": {
+            "actions": actions,
+            "positions": [0, 90, 1.5, None, None, None],
+            "rtts": rtts,
+            "absent": [
+                "0:00:00",
+                "0:01:30",
+                "0:00:01.5",
+                "0:10:00",
+                "1:00:00",
+                "1:11:11",
+                "0:00:09",
+                "99:99:99",
+                "NOT_IMPLEMENTED",
+                "424242",
+                "clip-title",
+                "192.0.2.10",
+                "example-clip",
+                "TrackURI",
+                "TrackMetaData",
+            ],
+        },
+    }
+
+
 def write_fixtures(directory: Path) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "segmented-multi-action.json").write_text(
@@ -214,3 +289,4 @@ def write_fixtures(directory: Path) -> None:
     (directory / "other-service.json").write_text(json.dumps(other_service_fixture(), indent=2) + "\n")
     (directory / "segmented-transport.json").write_text(json.dumps(transport_fixture(), indent=2) + "\n")
     (directory / "malformed-transport.json").write_text(json.dumps(malformed_fixture(), indent=2) + "\n")
+    (directory / "position-reltime.json").write_text(json.dumps(position_fixture(), indent=2) + "\n")
