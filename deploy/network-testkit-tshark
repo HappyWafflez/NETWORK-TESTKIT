@@ -1,0 +1,15 @@
+#!/usr/bin/python3
+"""Root-owned launcher. It loads only the root-owned guard beside this install."""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+lib = Path("/usr/local/lib/network-testkit")
+sys.path.insert(0, str(lib))
+from tshark_guard import main  # noqa: E402
+
+raise SystemExit(main(sys.argv))

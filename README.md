@@ -10,13 +10,13 @@ The tool keeps action names, HTTP status codes, UPnP error codes, and timings. I
 - The distro `tshark` package from your existing OS repositories, installed with recommendations off so the Wireshark GUI is not pulled in.
 - `dumpcap` from that package, with file capabilities `cap_net_raw` and `cap_net_admin`, owned by `root:wireshark`, and not executable by everyone. On Debian, the package question “Should non-superusers be able to capture packets?” selects this layout. The capability fallback inside the package is a setuid `dumpcap`; this tool refuses that fallback.
 - `tshark` itself must be the normal `/usr/bin/tshark` binary: no setuid bit and no file capabilities.
-- Do not add your user to the `wireshark` group, and do not add a sudoers rule. When `dumpcap` is executable only by that group, this tool requests the group for the `tshark` process alone:
+- Do not add your user to the `wireshark` group, and do not allow `tshark` itself in sudoers. When `dumpcap` is executable only by that group, install the root-owned guard and allow only that program:
 
-```sh
-sudo -n -u "$USER" -g wireshark -- /usr/bin/tshark -p ...
+```sudoers
+USER ALL=(USER:wireshark) NOPASSWD: /usr/local/sbin/network-testkit-tshark
 ```
 
-That process stays your user. It is not root. `sudo -n` must already work for this form; the tool will not prompt and will not change sudoers.
+Copy `src/network_testkit/tshark_guard.py` to `/usr/local/lib/network-testkit/tshark_guard.py` and `deploy/network-testkit-tshark` to `/usr/local/sbin/network-testkit-tshark`. Both files and their directories must be owned by root and not writable by the capture user. The guard accepts one non-promiscuous `tshark` command for one local endpoint, for 1 to 150 seconds, and refuses a writer, monitor mode, and `any`. The process stays your user. It is not root. Delete the sudoers file to revoke it. This tool does not edit sudoers, group membership, or file capabilities.
 
 Check the layout before a capture:
 
@@ -100,7 +100,7 @@ The summary pairs each request with the response on the same TCP stream and repe
 
 ## Permissions
 
-The capture process is your user id. Root is refused. A world-executable `dumpcap`, a setuid `dumpcap`, or file capabilities on `tshark` are refused. The tool does not change ownership, modes, capabilities, group membership, or sudoers.
+The capture process is your user id. Root is refused. A world-executable `dumpcap`, a setuid `dumpcap`, or file capabilities on `tshark` are refused. The tool does not change ownership, modes, capabilities, group membership, or sudoers. Revoke the per-run path by deleting `/etc/sudoers.d/network-testkit`, `/usr/local/sbin/network-testkit-tshark`, and `/usr/local/lib/network-testkit`.
 
 Exit codes: `0` finished, `2` bad arguments or a stale stop file, `3` privilege or `tshark` missing, `4` capture did not arm or did not stop cleanly, `5` the endpoint is outside the limits above.
 

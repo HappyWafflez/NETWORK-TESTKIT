@@ -12,6 +12,8 @@ from pathlib import Path
 
 DUMPCAP = Path("/usr/bin/dumpcap")
 TSHARK = Path("/usr/bin/tshark")
+GUARD = Path("/usr/local/sbin/network-testkit-tshark")
+GUARD_LIB = Path("/usr/local/lib/network-testkit/tshark_guard.py")
 
 
 class PrivilegeError(RuntimeError):
@@ -54,6 +56,34 @@ def _distro_bin(path: Path) -> Path:
     return path
 
 
+def _root_unwritable(path: Path) -> bool:
+    if path.is_symlink():
+        return False
+    try:
+        info = path.stat()
+    except OSError:
+        return False
+    mode = stat.S_IMODE(info.st_mode)
+    return info.st_uid == 0 and not mode & 0o022 and not info.st_mode & (stat.S_ISUID | stat.S_ISGID)
+
+
+def guard_ready() -> bool:
+    """True when the root-owned guard is the only per-run capture entry."""
+    if not GUARD.exists() and not GUARD_LIB.exists():
+        return False
+    required = (
+        Path("/usr/local"),
+        Path("/usr/local/sbin"),
+        Path("/usr/local/lib"),
+        GUARD_LIB.parent,
+        GUARD,
+        GUARD_LIB,
+    )
+    if not all(_root_unwritable(path) for path in required) or not os.access(GUARD, os.X_OK):
+        raise PrivilegeError("capture guard is not a root-owned unwritable executable")
+    return True
+
+
 def assess() -> dict[str, object]:
     """Describe the capture grant. Raise when it is broader than dumpcap's group."""
     if os.geteuid() == 0:
@@ -79,16 +109,23 @@ def assess() -> dict[str, object]:
     except OSError:
         permanent = False
     per_run = not os.access(dumpcap, os.X_OK)
-    if per_run:
+    guarded = guard_ready()
+    if guarded or per_run:
         if group != "wireshark" or not mode & 0o010:
             raise PrivilegeError("dumpcap is not limited to the wireshark group")
-        prefix = ["sudo", "-n", "-u", user, "-g", "wireshark", "--"]
-        uid = subprocess.run(prefix + ["id", "-u"], check=False, capture_output=True, text=True)
-        name = subprocess.run(prefix + ["id", "-gn"], check=False, capture_output=True, text=True)
-        if uid.returncode != 0 or uid.stdout.strip() in {"", "0"} or uid.stdout.strip() != str(os.geteuid()):
-            raise PrivilegeError("per-run wireshark group did not stay the calling user")
-        if name.returncode != 0 or name.stdout.strip() != "wireshark":
-            raise PrivilegeError("per-run group context is not wireshark")
+        if guarded:
+            prefix = ["sudo", "-n", "-u", user, "-g", "wireshark", "--", str(GUARD)]
+            probe = subprocess.run(prefix + ["--check"], check=False, capture_output=True, text=True)
+            if probe.returncode != 0 or probe.stdout.strip() != f"uid={os.geteuid()} group=wireshark":
+                raise PrivilegeError("per-run capture guard did not stay the calling user in group wireshark")
+        else:
+            prefix = ["sudo", "-n", "-u", user, "-g", "wireshark", "--"]
+            uid = subprocess.run(prefix + ["id", "-u"], check=False, capture_output=True, text=True)
+            name = subprocess.run(prefix + ["id", "-gn"], check=False, capture_output=True, text=True)
+            if uid.returncode != 0 or uid.stdout.strip() in {"", "0"} or uid.stdout.strip() != str(os.geteuid()):
+                raise PrivilegeError("per-run wireshark group did not stay the calling user")
+            if name.returncode != 0 or name.stdout.strip() != "wireshark":
+                raise PrivilegeError("per-run group context is not wireshark")
     else:
         prefix = []
     return {
@@ -101,6 +138,7 @@ def assess() -> dict[str, object]:
         "dumpcap_caps": caps,
         "permanent_wireshark_group": permanent,
         "per_run_group": per_run,
+        "guard": guarded,
         "argv_prefix": prefix,
     }
 
