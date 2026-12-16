@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+*.pcap
+*.pcapng
+*.cap
+smoke-out/
+out/
+ready.json
+stop

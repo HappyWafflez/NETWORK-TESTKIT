@@ -1,0 +1,309 @@
+"""Reassemble one TCP stream in memory and keep only AVTransport outcomes."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+MAX_SEGMENT = 16 * 1024
+MAX_FLOW = 64 * 1024
+MAX_MESSAGES = 64
+
+_AV_ACTION = re.compile(
+    rb'^"?urn:schemas-upnp-org:service:AVTransport:\d+#([A-Za-z][A-Za-z0-9]{0,63})"?$',
+    re.I,
+)
+_ERROR_CODE = re.compile(rb"<errorCode>\s*(\d{1,4})\s*</errorCode>", re.I)
+_FAULT_MARK = re.compile(rb"UPnPError|faultcode", re.I)
+_HEX = re.compile(r"[0-9a-fA-F]+")
+
+REQUEST_KEYS = ("ts", "elapsed_ms", "stream", "direction", "action")
+RESPONSE_KEYS = REQUEST_KEYS + ("http_status", "fault_code", "rtt_ms")
+
+
+class SanitizeError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class Segment:
+    ts: float
+    stream: int
+    seq: int
+    src: str
+    dst: str
+    sport: int
+    dport: int
+    payload: bytes
+
+
+@dataclass
+class _Stats:
+    dropped_non_av: int = 0
+    truncated: int = 0
+    oversize: int = 0
+    unmatched_requests: int = 0
+
+
+def parse_tshark_line(line: str) -> Segment | None:
+    parts = line.rstrip("\r\n").split("\t")
+    if len(parts) < 10:
+        return None
+    ts_s, stream_s, seq_s, ip_src, ip_dst, v6_src, v6_dst, sport_s, dport_s, payload = parts[:10]
+    src = ip_src or v6_src
+    dst = ip_dst or v6_dst
+    if not src or not dst or not payload:
+        return None
+    raw = payload.replace(":", "").replace(" ", "")
+    if not _HEX.fullmatch(raw) or len(raw) % 2:
+        return None
+    data = bytes.fromhex(raw)
+    if len(data) > MAX_SEGMENT:
+        return None
+    try:
+        return Segment(
+            ts=float(ts_s),
+            stream=int(stream_s),
+            seq=int(seq_s),
+            src=src,
+            dst=dst,
+            sport=int(sport_s),
+            dport=int(dport_s),
+            payload=data,
+        )
+    except ValueError:
+        return None
+
+
+def _on_endpoint(seg: Segment, local: str, renderer: str, port: int) -> str | None:
+    ends = {seg.src, seg.dst}
+    if local != renderer and (local not in ends or renderer not in ends):
+        return None
+    if local == renderer and (seg.src != renderer or seg.dst != renderer):
+        return None
+    if seg.dst == renderer and seg.dport == port:
+        return "request"
+    if seg.src == renderer and seg.sport == port:
+        return "response"
+    return None
+
+
+def _merge(chunks: list[tuple[int, bytes, float]]) -> tuple[bytes, list[tuple[int, int, float]]] | None:
+    if not chunks:
+        return b"", []
+    blob: dict[int, int] = {}
+    stamps: dict[int, float] = {}
+    for seq, data, ts in chunks:
+        if len(data) > MAX_SEGMENT:
+            return None
+        for offset, byte in enumerate(data):
+            pos = seq + offset
+            previous = blob.get(pos)
+            if previous is not None and previous != byte:
+                return None
+            blob[pos] = byte
+            stamps[pos] = ts
+            if len(blob) > MAX_FLOW:
+                return None
+    start = min(blob)
+    out = bytearray()
+    cover: list[tuple[int, int, float]] = []
+    run_at = 0
+    current = stamps[start]
+    pos = start
+    while pos in blob:
+        stamp = stamps[pos]
+        if stamp != current:
+            cover.append((run_at, len(out), current))
+            run_at = len(out)
+            current = stamp
+        out.append(blob[pos])
+        pos += 1
+    cover.append((run_at, len(out), current))
+    return bytes(out), cover
+
+
+def _stamp_at(cover: list[tuple[int, int, float]], index: int) -> float:
+    for start, end, ts in cover:
+        if start <= index < end or (index == end and index == start):
+            return ts
+    return cover[-1][2] if cover else 0.0
+
+
+def _headers(block: bytes) -> dict[bytes, bytes]:
+    found: dict[bytes, bytes] = {}
+    for line in block.split(b"\r\n")[1:]:
+        if b":" not in line:
+            continue
+        name, value = line.split(b":", 1)
+        found[name.strip().lower()] = value.strip()
+    return found
+
+
+def _action_name(headers: dict[bytes, bytes]) -> str | None:
+    match = _AV_ACTION.fullmatch(headers.get(b"soapaction", b""))
+    if not match:
+        return None
+    return match.group(1).decode("ascii")
+
+
+def _fault_code(body: bytes) -> int | None:
+    if not _FAULT_MARK.search(body):
+        return None
+    match = _ERROR_CODE.search(body)
+    if not match:
+        return None
+    return int(match.group(1))
+
+
+def _messages(
+    payload: bytes,
+    cover: list[tuple[int, int, float]],
+    direction: str,
+) -> tuple[list[tuple[float, str | None, int | None, int | None]], bool]:
+    """Return (messages, truncated). Each message is ts, action, status, fault."""
+    out: list[tuple[float, str | None, int | None, int | None]] = []
+    cursor = 0
+    while cursor < len(payload) and len(out) < MAX_MESSAGES:
+        mark = payload.find(b"\r\n\r\n", cursor)
+        if mark < 0:
+            return out, cursor < len(payload)
+        header = payload[cursor:mark]
+        headers = _headers(header)
+        start = header.split(b"\r\n", 1)[0]
+        try:
+            length = int(headers.get(b"content-length", b"0"))
+        except ValueError:
+            return out, True
+        if length < 0 or length > MAX_SEGMENT:
+            return out, True
+        body_at = mark + 4
+        body_end = body_at + length
+        if body_end > len(payload):
+            return out, True
+        body = payload[body_at:body_end]
+        if start.startswith(b"HTTP/"):
+            parts = start.split()
+            status = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+            fault = _fault_code(body) if status is not None else None
+            item = (_stamp_at(cover, body_end - 1), None, status, fault)
+        elif start.startswith((b"POST ", b"GET ", b"HEAD ", b"M-POST ")):
+            item = (_stamp_at(cover, max(cursor, body_end - 1)), _action_name(headers), None, None)
+        else:
+            return out, True
+        out.append(item)
+        del body
+        cursor = body_end
+    return out, False
+
+
+def evidence(
+    segments: list[Segment],
+    *,
+    local: str,
+    renderer: str,
+    port: int,
+) -> tuple[list[dict[str, object]], dict[str, object]]:
+    stats = _Stats()
+    grouped: dict[tuple[int, str], list[tuple[int, bytes, float]]] = {}
+    for seg in segments:
+        if len(seg.payload) > MAX_SEGMENT:
+            stats.oversize += 1
+            continue
+        direction = _on_endpoint(seg, local, renderer, port)
+        if direction is None:
+            continue
+        grouped.setdefault((seg.stream, direction), []).append((seg.seq, seg.payload, seg.ts))
+
+    parsed: list[tuple[int, float, str, str | None, int | None, int | None]] = []
+    for (stream, direction), chunks in grouped.items():
+        merged = _merge(chunks)
+        if merged is None:
+            stats.oversize += 1
+            continue
+        payload, cover = merged
+        messages, truncated = _messages(payload, cover, direction)
+        if truncated:
+            stats.truncated += 1
+        for ts, action, status, fault in messages:
+            parsed.append((stream, ts, direction, action, status, fault))
+        del payload
+
+    parsed.sort(key=lambda item: (item[0], item[1], 0 if item[2] == "request" else 1))
+    pending: dict[int, list[tuple[float, str | None]]] = {}
+    rows: list[dict[str, object]] = []
+    t0 = min((seg.ts for seg in segments), default=0.0)
+
+    def elapsed(ts: float) -> int:
+        return int(round((ts - t0) * 1000))
+
+    for stream, ts, direction, action, status, fault in parsed:
+        if direction == "request":
+            pending.setdefault(stream, []).append((ts, action))
+            continue
+        queue = pending.get(stream) or []
+        if not queue:
+            stats.unmatched_requests += 0
+            continue
+        req_ts, req_action = queue.pop(0)
+        if not req_action:
+            stats.dropped_non_av += 1
+            continue
+        rtt = int(round((ts - req_ts) * 1000))
+        rows.append(
+            {
+                "ts": req_ts,
+                "elapsed_ms": elapsed(req_ts),
+                "stream": stream,
+                "direction": "request",
+                "action": req_action,
+            }
+        )
+        rows.append(
+            {
+                "ts": ts,
+                "elapsed_ms": elapsed(ts),
+                "stream": stream,
+                "direction": "response",
+                "action": req_action,
+                "http_status": status,
+                "fault_code": fault,
+                "rtt_ms": rtt,
+            }
+        )
+    for queue in pending.values():
+        for _ts, action in queue:
+            if action:
+                stats.unmatched_requests += 1
+            else:
+                stats.dropped_non_av += 1
+
+    public: list[dict[str, object]] = []
+    for row in rows:
+        keys = REQUEST_KEYS if row["direction"] == "request" else RESPONSE_KEYS
+        public.append({key: row[key] for key in keys})
+    summary = {
+        "dropped_non_av": stats.dropped_non_av,
+        "truncated": stats.truncated,
+        "oversize": stats.oversize,
+        "unmatched_requests": stats.unmatched_requests,
+        "pairs": [
+            {
+                "stream": row["stream"],
+                "action": row["action"],
+                "http_status": row["http_status"],
+                "fault_code": row["fault_code"],
+                "rtt_ms": row["rtt_ms"],
+                "request_elapsed_ms": int(row["elapsed_ms"]) - int(row["rtt_ms"]),
+            }
+            for row in public
+            if row["direction"] == "response"
+        ],
+    }
+    for row in public:
+        stamp = float(row["ts"])  # type: ignore[arg-type]
+        row["ts"] = (
+            datetime.fromtimestamp(stamp, timezone.utc).astimezone().isoformat(timespec="milliseconds")
+        )
+    return public, summary

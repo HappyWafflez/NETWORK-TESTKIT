@@ -1,0 +1,12 @@
+[project]
+name = "network-testkit"
+version = "0.1.0"
+description = "Time-bounded, non-promiscuous AVTransport evidence for one local renderer."
+requires-python = ">=3.11"
+readme = "README.md"
+
+[project.scripts]
+network-testkit = "network_testkit.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

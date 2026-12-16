@@ -1,0 +1,78 @@
+"""Offline checks for segmented AVTransport evidence."""
+
+from __future__ import annotations
+
+import json
+import unittest
+from pathlib import Path
+
+from network_testkit.sanitize import Segment, evidence, parse_tshark_line
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+
+
+def load(name: str) -> dict:
+    return json.loads((FIXTURES / name).read_text())
+
+
+def segments_of(doc: dict) -> list[Segment]:
+    return [
+        Segment(
+            ts=float(item["ts"]),
+            stream=int(item["stream"]),
+            seq=int(item["seq"]),
+            src=str(item["src"]),
+            dst=str(item["dst"]),
+            sport=int(item["sport"]),
+            dport=int(item["dport"]),
+            payload=bytes.fromhex(str(item["payload_hex"])),
+        )
+        for item in doc["segments"]
+    ]
+
+
+class EvidenceTests(unittest.TestCase):
+    def test_segmented_responses_and_multiple_actions(self) -> None:
+        doc = load("segmented-multi-action.json")
+        rows, summary = evidence(
+            segments_of(doc),
+            local=doc["local"],
+            renderer=doc["renderer"],
+            port=doc["port"],
+        )
+        rendered = json.dumps({"rows": rows, "summary": summary})
+        for secret in doc["expect"]["absent"]:
+            self.assertNotIn(secret, rendered)
+        self.assertEqual(summary["pairs"], [
+            {**pair, "stream": 0, "request_elapsed_ms": 0 if pair["action"] == "GetTransportInfo" else 100}
+            for pair in doc["expect"]["pairs"]
+        ])
+        self.assertEqual([row["direction"] for row in rows], ["request", "response", "request", "response"])
+        self.assertEqual(summary["truncated"], 0)
+
+    def test_other_service_is_counted_not_named(self) -> None:
+        doc = load("other-service.json")
+        rows, summary = evidence(
+            segments_of(doc),
+            local=doc["local"],
+            renderer=doc["renderer"],
+            port=doc["port"],
+        )
+        rendered = json.dumps({"rows": rows, "summary": summary})
+        self.assertEqual(rows, [])
+        self.assertEqual(summary["dropped_non_av"], doc["expect"]["dropped_non_av"])
+        for secret in doc["expect"]["absent"]:
+            self.assertNotIn(secret, rendered)
+
+    def test_tshark_field_line(self) -> None:
+        parsed = parse_tshark_line(
+            "1.5\t0\t1000\t192.168.0.10\t192.168.0.20\t\t\t40000\t8200\t50:4f:53:54\n"
+        )
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed.payload, b"POST")
+        self.assertEqual(parsed.dport, 8200)
+
+
+if __name__ == "__main__":
+    unittest.main()
