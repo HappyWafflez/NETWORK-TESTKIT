@@ -103,7 +103,3 @@ The summary pairs each request with the response on the same TCP stream and repe
 The capture process is your user id. Root is refused. A world-executable `dumpcap`, a setuid `dumpcap`, or file capabilities on `tshark` are refused. The tool does not change ownership, modes, capabilities, group membership, or sudoers. Revoke the per-run path by deleting `/etc/sudoers.d/network-testkit`, `/usr/local/sbin/network-testkit-tshark`, and `/usr/local/lib/network-testkit`.
 
 Exit codes: `0` finished, `2` bad arguments or a stale stop file, `3` privilege or `tshark` missing, `4` capture did not arm or did not stop cleanly, `5` the endpoint is outside the limits above.
-
-## Layout
-
-Keep this checkout in its own directory. Upgrade or install only the `tshark` package and the libraries that package requires. Do not run a full system upgrade as part of installing it.
