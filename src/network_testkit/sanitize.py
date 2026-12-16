@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
+
+from network_testkit.av_xml import allowlisted, fault_code
 
 MAX_SEGMENT = 16 * 1024
 MAX_FLOW = 64 * 1024
@@ -14,12 +16,28 @@ _AV_ACTION = re.compile(
     rb'^"?urn:schemas-upnp-org:service:AVTransport:\d+#([A-Za-z][A-Za-z0-9]{0,63})"?$',
     re.I,
 )
-_ERROR_CODE = re.compile(rb"<errorCode>\s*(\d{1,4})\s*</errorCode>", re.I)
-_FAULT_MARK = re.compile(rb"UPnPError|faultcode", re.I)
 _HEX = re.compile(r"[0-9a-fA-F]+")
 
 REQUEST_KEYS = ("ts", "elapsed_ms", "stream", "direction", "action")
 RESPONSE_KEYS = REQUEST_KEYS + ("http_status", "fault_code", "rtt_ms")
+OPTIONAL_KEYS = ("transport_state", "current_speed", "requested_speed", "current_actions")
+
+
+def _pair(request: dict[str, object], response: dict[str, object]) -> dict[str, object]:
+    pair: dict[str, object] = {
+        "stream": response["stream"],
+        "action": response["action"],
+        "http_status": response["http_status"],
+        "fault_code": response["fault_code"],
+        "rtt_ms": response["rtt_ms"],
+        "request_elapsed_ms": int(response["elapsed_ms"]) - int(response["rtt_ms"]),  # type: ignore[arg-type]
+    }
+    if "requested_speed" in request:
+        pair["requested_speed"] = request["requested_speed"]
+    for key in ("transport_state", "current_speed", "current_actions"):
+        if key in response:
+            pair[key] = response[key]
+    return pair
 
 
 class SanitizeError(ValueError):
@@ -148,22 +166,21 @@ def _action_name(headers: dict[bytes, bytes]) -> str | None:
     return match.group(1).decode("ascii")
 
 
-def _fault_code(body: bytes) -> int | None:
-    if not _FAULT_MARK.search(body):
-        return None
-    match = _ERROR_CODE.search(body)
-    if not match:
-        return None
-    return int(match.group(1))
+@dataclass
+class _Observed:
+    ts: float
+    action: str | None
+    status: int | None
+    fault: int | None
+    fields: dict[str, object] = field(default_factory=dict)
 
 
 def _messages(
     payload: bytes,
     cover: list[tuple[int, int, float]],
-    direction: str,
-) -> tuple[list[tuple[float, str | None, int | None, int | None]], bool]:
-    """Return (messages, truncated). Each message is ts, action, status, fault."""
-    out: list[tuple[float, str | None, int | None, int | None]] = []
+) -> tuple[list[_Observed], bool]:
+    """Return parsed messages and whether the tail was truncated."""
+    out: list[_Observed] = []
     cursor = 0
     while cursor < len(payload) and len(out) < MAX_MESSAGES:
         mark = payload.find(b"\r\n\r\n", cursor)
@@ -183,13 +200,19 @@ def _messages(
         if body_end > len(payload):
             return out, True
         body = payload[body_at:body_end]
+        fields = allowlisted(body)
         if start.startswith(b"HTTP/"):
             parts = start.split()
             status = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
-            fault = _fault_code(body) if status is not None else None
-            item = (_stamp_at(cover, body_end - 1), None, status, fault)
+            item = _Observed(_stamp_at(cover, body_end - 1), None, status, fault_code(body), fields)
         elif start.startswith((b"POST ", b"GET ", b"HEAD ", b"M-POST ")):
-            item = (_stamp_at(cover, max(cursor, body_end - 1)), _action_name(headers), None, None)
+            item = _Observed(
+                _stamp_at(cover, max(cursor, body_end - 1)),
+                _action_name(headers),
+                None,
+                None,
+                fields,
+            )
         else:
             return out, True
         out.append(item)
@@ -216,90 +239,85 @@ def evidence(
             continue
         grouped.setdefault((seg.stream, direction), []).append((seg.seq, seg.payload, seg.ts))
 
-    parsed: list[tuple[int, float, str, str | None, int | None, int | None]] = []
+    parsed: list[tuple[int, str, _Observed]] = []
     for (stream, direction), chunks in grouped.items():
         merged = _merge(chunks)
         if merged is None:
             stats.oversize += 1
             continue
         payload, cover = merged
-        messages, truncated = _messages(payload, cover, direction)
+        messages, truncated = _messages(payload, cover)
         if truncated:
             stats.truncated += 1
-        for ts, action, status, fault in messages:
-            parsed.append((stream, ts, direction, action, status, fault))
+        for item in messages:
+            parsed.append((stream, direction, item))
         del payload
 
-    parsed.sort(key=lambda item: (item[0], item[1], 0 if item[2] == "request" else 1))
-    pending: dict[int, list[tuple[float, str | None]]] = {}
+    parsed.sort(key=lambda item: (item[0], item[2].ts, 0 if item[1] == "request" else 1))
+    pending: dict[int, list[_Observed]] = {}
     rows: list[dict[str, object]] = []
     t0 = min((seg.ts for seg in segments), default=0.0)
 
     def elapsed(ts: float) -> int:
         return int(round((ts - t0) * 1000))
 
-    for stream, ts, direction, action, status, fault in parsed:
+    for stream, direction, item in parsed:
         if direction == "request":
-            pending.setdefault(stream, []).append((ts, action))
+            pending.setdefault(stream, []).append(item)
             continue
         queue = pending.get(stream) or []
         if not queue:
-            stats.unmatched_requests += 0
             continue
-        req_ts, req_action = queue.pop(0)
-        if not req_action:
+        request = queue.pop(0)
+        if not request.action:
             stats.dropped_non_av += 1
             continue
-        rtt = int(round((ts - req_ts) * 1000))
+        rtt = int(round((item.ts - request.ts) * 1000))
         rows.append(
             {
-                "ts": req_ts,
-                "elapsed_ms": elapsed(req_ts),
+                "ts": request.ts,
+                "elapsed_ms": elapsed(request.ts),
                 "stream": stream,
                 "direction": "request",
-                "action": req_action,
+                "action": request.action,
+                **request.fields,
             }
         )
         rows.append(
             {
-                "ts": ts,
-                "elapsed_ms": elapsed(ts),
+                "ts": item.ts,
+                "elapsed_ms": elapsed(item.ts),
                 "stream": stream,
                 "direction": "response",
-                "action": req_action,
-                "http_status": status,
-                "fault_code": fault,
+                "action": request.action,
+                "http_status": item.status,
+                "fault_code": item.fault,
                 "rtt_ms": rtt,
+                **item.fields,
             }
         )
     for queue in pending.values():
-        for _ts, action in queue:
-            if action:
+        for item in queue:
+            if item.action:
                 stats.unmatched_requests += 1
             else:
                 stats.dropped_non_av += 1
 
-    public: list[dict[str, object]] = []
-    for row in rows:
+    def publish(row: dict[str, object]) -> dict[str, object]:
         keys = REQUEST_KEYS if row["direction"] == "request" else RESPONSE_KEYS
-        public.append({key: row[key] for key in keys})
+        published = {key: row[key] for key in keys}
+        for key in OPTIONAL_KEYS:
+            if key in row:
+                published[key] = row[key]
+        return published
+
+    public: list[dict[str, object]] = [publish(row) for row in rows]
     summary = {
         "dropped_non_av": stats.dropped_non_av,
         "truncated": stats.truncated,
         "oversize": stats.oversize,
         "unmatched_requests": stats.unmatched_requests,
-        "pairs": [
-            {
-                "stream": row["stream"],
-                "action": row["action"],
-                "http_status": row["http_status"],
-                "fault_code": row["fault_code"],
-                "rtt_ms": row["rtt_ms"],
-                "request_elapsed_ms": int(row["elapsed_ms"]) - int(row["rtt_ms"]),
-            }
-            for row in public
-            if row["direction"] == "response"
-        ],
+        "pairs": [_pair(request, response) for request, response in zip(public[0::2], public[1::2])],
     }
     for row in public:
         stamp = float(row["ts"])  # type: ignore[arg-type]

@@ -50,12 +50,27 @@ class _Handler(BaseHTTPRequestHandler):
         if name == "GetTransportInfo":
             body = _soap(
                 f'<u:GetTransportInfoResponse xmlns:u="{AV}">'
-                "<CurrentTransportState>STOPPED</CurrentTransportState>"
-                "<CurrentTransportStatus>OK</CurrentTransportStatus>"
+                '<CurrentTransportState u:val="STOPPED"/>'
                 "<CurrentSpeed>1</CurrentSpeed>"
                 "</u:GetTransportInfoResponse>"
             )
+            raw = _http(200, "OK", body)
+            cut = raw.find(b"STOPPED")
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.connection.sendall(raw[:cut])
+            time.sleep(0.05)
+            self.connection.sendall(raw[cut:])
+            return
+        if name == "GetCurrentTransportActions":
+            body = _soap(
+                f'<u:GetCurrentTransportActionsResponse xmlns:u="{AV}">'
+                "<Actions>Play, Pause, VendorOnly, Stop</Actions>"
+                "</u:GetCurrentTransportActionsResponse>"
+            )
             self.connection.sendall(_http(200, "OK", body))
+            return
+        if name == "Play":
+            self.connection.sendall(_http(200, "OK", _soap("")))
             return
         body = _soap(
             "<s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring>"
@@ -141,6 +156,19 @@ def run_smoke(out_dir: Path) -> int:
         if ("GetTransportInfo", 200, None) not in pairs or ("StatusProbe", 500, 401) not in pairs:
             print(f"missing correlated actions: {sorted(pairs)!r}", file=sys.stderr)
             return 4
+        by_action = {item["action"]: item for item in summary["pairs"]}
+        info = by_action.get("GetTransportInfo") or {}
+        actions = by_action.get("GetCurrentTransportActions") or {}
+        play = by_action.get("Play") or {}
+        if info.get("transport_state") != "STOPPED" or info.get("current_speed") != 1:
+            print("transport state or current speed missing", file=sys.stderr)
+            return 4
+        if actions.get("current_actions") != ["Play", "Pause", "Stop"] or "VendorOnly" in blob:
+            print("current action names were not allowlisted", file=sys.stderr)
+            return 4
+        if play.get("requested_speed") != 2 or "424242" in blob:
+            print("requested speed missing or an id was retained", file=sys.stderr)
+            return 4
         if summary.get("stopped") != "stop-file" or summary.get("duration_s") != 150:
             print("early stop under the 150s cap was not recorded", file=sys.stderr)
             return 4
@@ -178,8 +206,14 @@ def _exchange(port: int) -> None:
 
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     try:
-        for action in ("GetTransportInfo", "StatusProbe"):
-            body = _soap(f'<u:{action} xmlns:u="{AV}"><InstanceID>0</InstanceID></u:{action}>')
+        bodies = {
+            "GetTransportInfo": "<InstanceID>0</InstanceID>",
+            "GetCurrentTransportActions": "<InstanceID>0</InstanceID>",
+            "Play": "<InstanceID>424242</InstanceID><Speed>2</Speed>",
+            "StatusProbe": "<InstanceID>0</InstanceID>",
+        }
+        for action, inner in bodies.items():
+            body = _soap(f'<u:{action} xmlns:u="{AV}">{inner}</u:{action}>')
             connection.request(
                 "POST",
                 "/avtransport/control",

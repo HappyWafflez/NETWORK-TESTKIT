@@ -60,7 +60,8 @@
         "action": "GetTransportInfo",
         "http_status": 200,
         "fault_code": null,
-        "rtt_ms": 25
+        "rtt_ms": 25,
+        "transport_state": "STOPPED"
       },
       {
         "action": "GetMediaInfo",

@@ -50,6 +50,40 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual([row["direction"] for row in rows], ["request", "response", "request", "response"])
         self.assertEqual(summary["truncated"], 0)
 
+    def test_segmented_transport_fields(self) -> None:
+        doc = load("segmented-transport.json")
+        rows, summary = evidence(
+            segments_of(doc),
+            local=doc["local"],
+            renderer=doc["renderer"],
+            port=doc["port"],
+        )
+        rendered = json.dumps({"rows": rows, "summary": summary})
+        for secret in doc["expect"]["absent"]:
+            self.assertNotIn(secret, rendered)
+        pair = summary["pairs"][0]
+        for key, value in doc["expect"]["pair"].items():
+            self.assertEqual(pair[key], value)
+        self.assertEqual(rows[0]["requested_speed"], 2)
+        self.assertNotIn("transport_state", rows[0])
+
+    def test_malformed_xml_keeps_status_only(self) -> None:
+        doc = load("malformed-transport.json")
+        rows, summary = evidence(
+            segments_of(doc),
+            local=doc["local"],
+            renderer=doc["renderer"],
+            port=doc["port"],
+        )
+        rendered = json.dumps({"rows": rows, "summary": summary})
+        for secret in doc["expect"]["absent"]:
+            self.assertNotIn(secret, rendered)
+        pair = summary["pairs"][0]
+        for key, value in doc["expect"]["pair"].items():
+            self.assertEqual(pair[key], value)
+        for extra in ("transport_state", "current_speed", "requested_speed", "current_actions"):
+            self.assertNotIn(extra, pair)
+
     def test_other_service_is_counted_not_named(self) -> None:
         doc = load("other-service.json")
         rows, summary = evidence(

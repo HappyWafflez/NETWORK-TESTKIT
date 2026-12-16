@@ -94,7 +94,13 @@ def multi_action_fixture() -> dict[str, object]:
         "segments": segments,
         "expect": {
             "pairs": [
-                {"action": "GetTransportInfo", "http_status": 200, "fault_code": None, "rtt_ms": 25},
+                {
+                    "action": "GetTransportInfo",
+                    "http_status": 200,
+                    "fault_code": None,
+                    "rtt_ms": 25,
+                    "transport_state": "STOPPED",
+                },
                 {"action": "GetMediaInfo", "http_status": 500, "fault_code": 701, "rtt_ms": 300},
             ],
             "absent": [TOKEN, URI, DESCRIPTION, "Authorization", "CurrentURI"],
@@ -122,9 +128,89 @@ def other_service_fixture() -> dict[str, object]:
     }
 
 
+def transport_fixture() -> dict[str, object]:
+    """Prefixed, attribute-bearing state split across TCP segments, plus a Play speed."""
+    play = request(
+        AV,
+        "Play",
+        envelope('<InstanceID xmlns:u="urn:example">424242</InstanceID><Speed>2</Speed>'),
+    )
+    state = (
+        '<?xml version="1.0"?>'
+        '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+        'xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">'
+        "<s:Body><u:GetTransportInfoResponse>"
+        '<CurrentTransportState u:val="PLAYING"/>'
+        "<CurrentSpeed>2</CurrentSpeed>"
+        "<CurrentURI>http://192.0.2.10/example-clip.mp4</CurrentURI>"
+        "<Actions>Play, Pause, VendorOnly, Seek</Actions>"
+        "</u:GetTransportInfoResponse></s:Body></s:Envelope>"
+    ).encode()
+    info = response(200, "OK", state)
+    cut = info.find(b"PLAYING")
+    client = 1000
+    server = 5000
+    return {
+        "local": LOCAL,
+        "renderer": RENDERER,
+        "port": PORT,
+        "segments": [
+            segment(3.0, client + 20, LOCAL, RENDERER, 40002, PORT, play[20:]),
+            segment(3.0, client, LOCAL, RENDERER, 40002, PORT, play[:20]),
+            segment(3.05, server + cut, RENDERER, LOCAL, PORT, 40002, info[cut:]),
+            segment(3.04, server, RENDERER, LOCAL, PORT, 40002, info[:cut]),
+        ],
+        "expect": {
+            "pair": {
+                "action": "Play",
+                "http_status": 200,
+                "fault_code": None,
+                "rtt_ms": 50,
+                "requested_speed": 2,
+                "transport_state": "PLAYING",
+                "current_speed": 2,
+                "current_actions": ["Play", "Pause", "Seek"],
+            },
+            "absent": ["424242", "VendorOnly", "192.0.2.10", "example-clip", "CurrentURI", "InstanceID"],
+        },
+    }
+
+
+def malformed_fixture() -> dict[str, object]:
+    junk = (
+        b"<CurrentTransportState>PLAYING</CurrentTransportState>"
+        b"<CurrentSpeed>2</CurrentSpeed><errorCode>701"
+        b"<InstanceID>424242</InstanceID>"
+        b"<CurrentURI>http://192.0.2.10/example-clip.mp4</CurrentURI>"
+    )
+    req = request(AV, "GetTransportInfo", envelope("<InstanceID>0</InstanceID>"))
+    resp = response(500, "Internal Server Error", junk)
+    return {
+        "local": LOCAL,
+        "renderer": RENDERER,
+        "port": PORT,
+        "segments": [
+            segment(4.0, 1000, LOCAL, RENDERER, 40003, PORT, req),
+            segment(4.2, 5000, RENDERER, LOCAL, PORT, 40003, resp[:40]),
+            segment(4.3, 5000 + 40, RENDERER, LOCAL, PORT, 40003, resp[40:]),
+        ],
+        "expect": {
+            "pair": {
+                "action": "GetTransportInfo",
+                "http_status": 500,
+                "fault_code": None,
+                "rtt_ms": 300,
+            },
+            "absent": ["PLAYING", "424242", "192.0.2.10", "701", "example-clip"],
+        },
+    }
+
+
 def write_fixtures(directory: Path) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "segmented-multi-action.json").write_text(
         json.dumps(multi_action_fixture(), indent=2) + "\n"
     )
     (directory / "other-service.json").write_text(json.dumps(other_service_fixture(), indent=2) + "\n")
+    (directory / "segmented-transport.json").write_text(json.dumps(transport_fixture(), indent=2) + "\n")
+    (directory / "malformed-transport.json").write_text(json.dumps(malformed_fixture(), indent=2) + "\n")
