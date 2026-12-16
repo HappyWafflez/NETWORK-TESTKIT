@@ -236,6 +236,9 @@ def run_capture(
                 notes = list(stderr_lines)
             if any("permission" in note.lower() for note in notes):
                 raise CaptureError(3, "dumpcap denied the capture")
+            if not any("Capturing on" in note for note in notes):
+                time.sleep(0.05)
+                continue
             found = _dumpcap_state(process.pid)
             if found is None:
                 time.sleep(0.05)

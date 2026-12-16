@@ -116,6 +116,7 @@ def run_smoke(out_dir: Path) -> int:
             print("ready file was not written", file=sys.stderr)
             return 4
         _exchange(port)
+        time.sleep(0.5)
         stop.write_text("stop\n")
         try:
             code = process.wait(timeout=20)
